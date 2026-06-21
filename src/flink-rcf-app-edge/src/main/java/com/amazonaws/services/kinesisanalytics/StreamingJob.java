@@ -6,6 +6,8 @@ package com.amazonaws.services.kinesisanalytics;
 import com.amazon.randomcutforest.RandomCutForest;
 import com.amazon.randomcutforest.runner.LineTransformer;
 
+import com.amazonaws.services.kinesisanalytics.contract.ContractEnforcedCsvEmitter;
+import com.amazonaws.services.kinesisanalytics.contract.ContractRegistry;
 import com.amazonaws.services.kinesisanalytics.operators.AnomalyDetector;
 import com.amazonaws.services.kinesisanalytics.operators.AnomalyJsonToStringPayloadFn;
 import com.amazonaws.services.kinesisanalytics.runtime.KinesisAnalyticsRuntime;
@@ -18,8 +20,10 @@ import org.apache.flink.api.common.time.Time;
 import org.apache.flink.api.java.utils.ParameterTool;
 import org.apache.flink.streaming.api.TimeCharacteristic;
 import org.apache.flink.streaming.api.datastream.DataStream;
+import org.apache.flink.streaming.api.datastream.SingleOutputStreamOperator;
 import org.apache.flink.streaming.api.environment.LocalStreamEnvironment;
 import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
+import org.apache.flink.util.OutputTag;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -108,8 +112,13 @@ public class StreamingJob extends AnomalyDetector {
 		params.add("ggStreamPort: "+parameter.get("ggStreamPort")+nl);
 		params.add("ggSourceStreamName: "+parameter.get("ggSourceStreamName")+nl);
 		params.add("ggTargetStreamName: "+parameter.get("ggTargetStreamName")+nl);
+		params.add("ggCsvTargetStreamName: "+parameter.get("ggCsvTargetStreamName")+nl);
+		params.add("ggViolationTargetStreamName: "+parameter.get("ggViolationTargetStreamName")+nl);
 		params.add("ggStreamBatchSize: "+parameter.get("ggStreamBatchSize")+nl);
 		params.add("ggStreamExportKinesis: "+parameter.get("ggStreamExportKinesis")+nl);
+		params.add("ContractDownstream: "+parameter.get("ContractDownstream")+nl);
+		params.add("ContractName: "+parameter.get("ContractName")+nl);
+		params.add("ContractVersion: "+parameter.get("ContractVersion")+nl);
 		
 		
 		params.add("RcfShingleSize: "+parameter.get("RcfShingleSize")+nl);
@@ -127,16 +136,41 @@ public class StreamingJob extends AnomalyDetector {
 		String ggStreamPort = parameter.get("ggStreamPort", "8089").toString();
 		String ggSourceStreamName = parameter.get("ggSourceStreamName", "TesimSourceStream").toString();
 		String ggTargetStreamName = parameter.get("ggTargetStreamName", "GGTargetStream").toString();
+		String ggCsvTargetStreamName = parameter.get("ggCsvTargetStreamName", "GGContractCsvStream").toString();
+		String ggViolationTargetStreamName = parameter.get("ggViolationTargetStreamName", "GGContractViolationStream").toString();
 		String ggStreamExportKinesis = parameter.get("ggStreamExportKinesis", "tep-ingest-greengrass").toString();
+		String ggViolationExportKinesis = parameter.get("ggViolationExportKinesis", "tep-contract-violations-greengrass").toString();
 		int ggStreamBatchSize = Integer.parseInt(parameter.get("ggStreamBatchSize", "100"));
 
-		DataStream<String> tesimStream = env.addSource(new StreamManagerSource(ggSourceStreamName, ggStreamHost, ggStreamPort))
-				.name("StreamManagerSourceStream")
+		ContractRegistry contractRegistry = new ContractRegistry();
+		logger.info("CONTRACT REGISTRY LOADED:\n{}", contractRegistry.dumpRegistryInfo());
+
+		final OutputTag<String> csvOutputTag = ContractEnforcedCsvEmitter.CSV_OUTPUT_TAG;
+		final OutputTag<String> violationOutputTag = ContractEnforcedCsvEmitter.VIOLATION_OUTPUT_TAG;
+
+		DataStream<String> sourceStream = env.addSource(new StreamManagerSource(ggSourceStreamName, ggStreamHost, ggStreamPort))
+				.name("StreamManagerSourceStream");
+
+		SingleOutputStreamOperator<String> contractEnrichedStream = sourceStream
+				.process(new ContractEnforcedCsvEmitter(parameter, contractRegistry, csvOutputTag, violationOutputTag))
+				.name("contractEnforcedCsvEmitter");
+
+		DataStream<String> tesimStream = contractEnrichedStream
 				.map(new AnomalyJsonToStringPayloadFn(parameter))
 				.name("AnomalyScoreFromTesimSource");
 
-		// this `sink` will define the ingestion to the target StreamManager
+		// this `sink` will define the ingestion to the target StreamManager (anomaly enriched payload)
 		tesimStream.addSink(new StreamManagerSink(region, ggTargetStreamName, ggStreamHost, ggStreamPort, ggStreamExportKinesis, ggStreamBatchSize)).name("StreamManagerSink");
+
+		// contract-enforced CSV side output -> dedicated StreamManager stream
+		DataStream<String> contractCsvStream = contractEnrichedStream.getSideOutput(csvOutputTag);
+		contractCsvStream.addSink(new StreamManagerSink(region, ggCsvTargetStreamName, ggStreamHost, ggStreamPort, ggStreamExportKinesis + "-csv", ggStreamBatchSize))
+				.name("ContractCsvStreamManagerSink");
+
+		// contract violation events -> dedicated StreamManager stream for data governance
+		DataStream<String> violationEventStream = contractEnrichedStream.getSideOutput(violationOutputTag);
+		violationEventStream.addSink(new StreamManagerSink(region, ggViolationTargetStreamName, ggStreamHost, ggStreamPort, ggViolationExportKinesis, ggStreamBatchSize))
+				.name("ContractViolationStreamManagerSink");
 		
 		
 		// get execution plan

@@ -5,6 +5,8 @@ package com.amazonaws.services.kinesisanalytics;
 
 import com.amazon.randomcutforest.RandomCutForest;
 import com.amazon.randomcutforest.runner.LineTransformer;
+import com.amazonaws.services.kinesisanalytics.contract.ContractEnforcedCsvEmitter;
+import com.amazonaws.services.kinesisanalytics.contract.ContractRegistry;
 import com.amazonaws.services.kinesisanalytics.flink.connectors.producer.FlinkKinesisFirehoseProducer;
 import com.amazonaws.services.kinesisanalytics.operators.AnomalyDetector;
 import com.amazonaws.services.kinesisanalytics.operators.AnomalyJsonToTimestreamPayloadFn;
@@ -19,20 +21,13 @@ import org.apache.flink.api.common.restartstrategy.RestartStrategies;
 import org.apache.flink.api.common.serialization.SimpleStringSchema;
 import org.apache.flink.api.common.time.Time;
 import org.apache.flink.api.java.utils.ParameterTool;
-import org.apache.flink.shaded.jackson2.com.fasterxml.jackson.databind.JsonNode;
-import org.apache.flink.shaded.jackson2.com.fasterxml.jackson.databind.ObjectMapper;
-import org.apache.flink.shaded.jackson2.com.fasterxml.jackson.dataformat.csv.CsvMapper;
-import org.apache.flink.shaded.jackson2.com.fasterxml.jackson.dataformat.csv.CsvSchema;
-import org.apache.flink.shaded.jackson2.com.fasterxml.jackson.dataformat.csv.CsvSchema.Builder;
 import org.apache.flink.streaming.api.datastream.DataStream;
 import org.apache.flink.streaming.api.datastream.SingleOutputStreamOperator;
 import org.apache.flink.streaming.api.environment.LocalStreamEnvironment;
 import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
-import org.apache.flink.streaming.api.functions.ProcessFunction;
 import org.apache.flink.streaming.connectors.kinesis.FlinkKinesisConsumer;
 import org.apache.flink.streaming.connectors.kinesis.config.AWSConfigConstants;
 import org.apache.flink.streaming.connectors.kinesis.config.ConsumerConfigConstants;
-import org.apache.flink.util.Collector;
 import org.apache.flink.util.OutputTag;
 
 import java.util.ArrayList;
@@ -81,6 +76,7 @@ public class StreamingJob extends AnomalyDetector {
 	private static final String DEFAULT_STREAM_NAME = "tep-ingest";
 	private static final String DEFAULT_REGION_NAME = "eu-central-1";
 	private static final String sideOutputDeliveryStreamName = "flinkSideDeliveryStream";
+	private static final String violationDeliveryStreamName = "flinkContractViolationStream";
 
 	public static DataStream<String> createKinesisSource(StreamExecutionEnvironment env, ParameterTool parameter)
 			throws Exception {
@@ -131,6 +127,16 @@ public class StreamingJob extends AnomalyDetector {
 		return sink;
 	}
 
+	private static FlinkKinesisFirehoseProducer<String> createViolationFirehoseSink(ParameterTool parameter) {
+
+		Properties outputProperties = new Properties();
+		outputProperties.setProperty(ConsumerConfigConstants.AWS_REGION, parameter.get("KinesisRegion", DEFAULT_REGION_NAME));
+
+		FlinkKinesisFirehoseProducer<String> sink = new FlinkKinesisFirehoseProducer<>(parameter.get("ViolationDeliveryStreamName", violationDeliveryStreamName),
+				new SimpleStringSchema(), outputProperties);
+		return sink;
+	}
+
 	@SuppressWarnings({ "serial" })
 	public static void main(String[] args) throws Exception {
 		
@@ -164,6 +170,10 @@ public class StreamingJob extends AnomalyDetector {
 		
 		params.add(nl+"InputStreamName: "+parameter.get("InputStreamName")+nl);
 		params.add("SideCSVDeliveryStreamName: "+parameter.get("SideCSVDeliveryStreamName")+nl);
+		params.add("ViolationDeliveryStreamName: "+parameter.get("ViolationDeliveryStreamName")+nl);
+		params.add("ContractDownstream: "+parameter.get("ContractDownstream")+nl);
+		params.add("ContractName: "+parameter.get("ContractName")+nl);
+		params.add("ContractVersion: "+parameter.get("ContractVersion")+nl);
 		params.add("TimeStreamRegion: "+parameter.get("TimeStreamRegion")+nl);
 		params.add("TimeStreamDbName: "+parameter.get("TimeStreamDbName")+nl);
 		params.add("TimeStreamTableName: "+parameter.get("TimeStreamTableName")+nl);
@@ -190,28 +200,15 @@ public class StreamingJob extends AnomalyDetector {
 		timestreamInitializer.createTable(databaseName, tableName);
 		//timestreamInitializer.createTable(databaseName, tableName2);
 
-		final OutputTag<String> outputTag = new OutputTag<String>("side-output") {};
+		ContractRegistry contractRegistry = new ContractRegistry();
+		System.out.println("CONTRACT REGISTRY LOADED:\n" + contractRegistry.dumpRegistryInfo());
 
-		DataStream<String> input = createKinesisSource(env, parameter)
-				.process(new ProcessFunction<String, String>() {
-				@Override
-				public void processElement(String value, Context ctx, Collector<String> out) throws Exception {
-					// emit data to regular output
-					out.collect(value);
-					// JSON->CSV
-					JsonNode jsonTree = new ObjectMapper().readTree(value);
-					Builder csvSchemaBuilder = CsvSchema.builder();
-					//JsonNode firstObject = jsonTree.elements().next();
-					jsonTree.fieldNames().forEachRemaining(fieldName -> {csvSchemaBuilder.addColumn(fieldName);} );
-					CsvSchema csvSchema = csvSchemaBuilder.build();
-					CsvMapper csvMapper = new CsvMapper();
-					String csvOut = csvMapper.writerFor(JsonNode.class)
-					  .with(csvSchema)
-					  .writeValueAsString(jsonTree);
-					// emit data to side output
-					ctx.output(outputTag, csvOut);
-				}
-			}).name("rawCsvEmitter");
+		final OutputTag<String> csvOutputTag = ContractEnforcedCsvEmitter.CSV_OUTPUT_TAG;
+		final OutputTag<String> violationOutputTag = ContractEnforcedCsvEmitter.VIOLATION_OUTPUT_TAG;
+
+		SingleOutputStreamOperator<String> input = createKinesisSource(env, parameter)
+				.process(new ContractEnforcedCsvEmitter(parameter, contractRegistry, csvOutputTag, violationOutputTag))
+				.name("contractEnforcedCsvEmitter");
 
 		DataStream<List<TimestreamPoint>> mainStream = createKinesisSource(env, parameter)
 				.map(new AnomalyJsonToTimestreamPayloadFn(parameter)).name("MaptoTimestreamPayload");
@@ -239,10 +236,15 @@ public class StreamingJob extends AnomalyDetector {
 		 * patternFinderStream.addSink(new TimestreamSink(region, databaseName, tableName2, batchSize)).name("TimeStreamSink2");
 		 */
 
-		// this side-`sink` will forward data to an existing firehose delivery stream
+		// this side-`sink` will forward contract-enforced CSV data to an existing firehose delivery stream
 		// (->S3)
-		DataStream<String> sideStream = ((SingleOutputStreamOperator<String>) input).getSideOutput(outputTag);
-		sideStream.addSink(createFirehoseSinkFromStaticConfig(parameter)).name("FireHoseSink");
+		DataStream<String> contractEnforcedCsvStream = input.getSideOutput(csvOutputTag);
+		contractEnforcedCsvStream.addSink(createFirehoseSinkFromStaticConfig(parameter)).name("ContractEnforcedCSVSink");
+
+		// this side-`sink` will forward contract violation events to a dedicated firehose delivery stream
+		// for data governance and replay repair
+		DataStream<String> violationEventStream = input.getSideOutput(violationOutputTag);
+		violationEventStream.addSink(createViolationFirehoseSink(parameter)).name("ContractViolationEventSink");
 
 		System.out.println(env.getExecutionPlan());
 		
